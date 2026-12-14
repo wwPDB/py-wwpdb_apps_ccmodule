@@ -1627,10 +1627,13 @@ class ChemCompWebAppWorker(object):
     def _ccAssign_assignAsIs(self):
         """ Assign each Not Assigned ligand group as its current (author) CCD id.
 
-        Prefers candidate hit-list assignment. When request value
-        force_assign_if_missing is truthy, Force Assigns (validate_ccid full then
-        assign_instance) when the current CCD is not offered as a candidate.
-        Does not Finish the module.
+        Matches Batch Search Summary / Finish semantics: instances whose Match
+        Status is "passed" are skipped (summary already shows them as assigned).
+
+        Prefers candidate hit-list assignment. When force_assign_if_missing is
+        truthy, Force Assigns (validate_ccid full then assign) when the current
+        CCD is not offered. Does not Finish the module and does not reload the
+        summary HTML.
 
         :Returns:
             JSON ResponseContent with assigned_groups, force_groups, assigned_instances.
@@ -1654,10 +1657,14 @@ class ChemCompWebAppWorker(object):
             rC.setError(errMsg="Assignment datastore is not ready. Wait for Batch Search Summary to finish loading.")
             return rC
         #
+        # Same visibility rule as the summary table / Finish button: skip "passed".
         groups = {}
         for instId in list(ccADS.getAuthAssignmentKeys() or []):
             annot = str(ccADS.getAnnotAssignment(instId) or "Not Assigned").strip()
             if annot and annot != "Not Assigned":
+                continue
+            match_status = str(ccADS.getBatchBestHitStatus(instId) or "").strip().lower()
+            if match_status == "passed":
                 continue
             group = str(ccADS.getAuthAssignment(instId) or "").strip()
             if not group:
@@ -1671,30 +1678,33 @@ class ChemCompWebAppWorker(object):
             rC.set("statustext", "nothing to assign")
             return rC
         #
-        # Fail fast before mutating when force is off and any group lacks the CCD in hits.
+        def _ccd_in_hits(inst_ids, ccd_id):
+            wanted = ccd_id.strip().upper()
+            for inst_id in inst_ids:
+                hits = ccADS.getTopHitsList(inst_id) or []
+                if not any(str((tup or ("",))[0] or "").strip().upper() == wanted for tup in hits):
+                    return False
+            return True
+
+        def _offered(inst_ids):
+            offered = []
+            for inst_id in inst_ids:
+                for tup in ccADS.getTopHitsList(inst_id) or []:
+                    cand = str((tup or ("",))[0] or "").strip().upper()
+                    if cand and cand != "NONE" and cand not in offered:
+                        offered.append(cand)
+            return offered
+
         missing = []
         for group, instIds in sorted(groups.items()):
-            ccdId = group.strip().upper()
-            ok_for_all = True
-            for instId in instIds:
-                hits = ccADS.getTopHitsList(instId) or []
-                if not any(str((tup or ("",))[0] or "").strip().upper() == ccdId for tup in hits):
-                    ok_for_all = False
-                    break
-            if not ok_for_all:
-                offered = []
-                for instId in instIds:
-                    for tup in ccADS.getTopHitsList(instId) or []:
-                        cand = str((tup or ("",))[0] or "").strip().upper()
-                        if cand and cand != "NONE" and cand not in offered:
-                            offered.append(cand)
-                missing.append((group, offered))
+            if not _ccd_in_hits(instIds, group):
+                missing.append((group, _offered(instIds)))
         #
         if missing and not allow_force:
             parts = []
             for group, offered in missing:
                 if offered:
-                    parts.append('%s (candidates: %s)' % (group, ", ".join(offered)))
+                    parts.append("%s (candidates: %s)" % (group, ", ".join(offered)))
                 else:
                     parts.append("%s (no candidates offered)" % group)
             rC.setError(
@@ -1711,18 +1721,12 @@ class ChemCompWebAppWorker(object):
         assigned_instances = []
         for group, instIds in sorted(groups.items()):
             ccdId = group.strip().upper()
-            needs_force = any(
-                not any(
-                    str((tup or ("",))[0] or "").strip().upper() == ccdId
-                    for tup in (ccADS.getTopHitsList(instId) or [])
-                )
-                for instId in instIds
-            )
-            inst_list = ",".join(instIds)
+            needs_force = not _ccd_in_hits(instIds, ccdId)
             if needs_force:
+                # Force match is the slow path (same as UI Force Assign confirm → validate).
                 self.__reqObj.setValue("vldtmode", "full")
                 self.__reqObj.setValue("instncmode", "all")
-                self.__reqObj.setValue("instidlist", inst_list)
+                self.__reqObj.setValue("instidlist", ",".join(instIds))
                 self.__reqObj.setValue("ccid", ccdId)
                 self.__reqObj.setValue("auth_assgn_grp", group)
                 vC = self._ccAssign_validateCcId()
@@ -1738,27 +1742,35 @@ class ChemCompWebAppWorker(object):
                     )
                     return rC
                 force_groups.append(group)
+                ccADS = ChemCompAssignDataStore(self.__reqObj, verbose=True, log=self.__lfh)
+                if not _ccd_in_hits(instIds, ccdId):
+                    rC.setError(
+                        errMsg=(
+                            'Force Assign validation for group %s as "%s" did not add that CCD to the hit list.'
+                            % (group, ccdId)
+                        )
+                    )
+                    return rC
             #
-            self.__reqObj.setValue("instidlist", inst_list)
-            self.__reqObj.setValue("ccid", ccdId)
-            self.__reqObj.setValue("assgn_mode", "glbl")
-            self.__reqObj.setValue("auth_assgn_grp", group)
-            self.__reqObj.setValue("frc_assgn_mode", "yes" if needs_force else "no")
-            aC = self._ccAssign_assignInstnc()
-            if aC is None or aC.isError():
-                err = ""
-                try:
-                    err = str(getattr(aC, "_cD", {}).get("errortext") or "").strip()  # pylint: disable=protected-access
-                except Exception:  # noqa: BLE001
-                    err = ""
-                rC.setError(errMsg=err or ('Assign failed for group %s as "%s".' % (group, ccdId)))
-                return rC
-            #
-            assigned_groups.append(group)
+            # Fast path: same writes as assign_instance, without nested request churn.
             for instId in instIds:
+                hitList = ccADS.getTopHitsList(instId) or []
+                ok = any(str((tup or ("",))[0] or "").strip().upper() == ccdId for tup in hitList)
+                if not ok:
+                    rC.setError(errMsg="%s is not in hit list for %s" % (ccdId, instId))
+                    return rC
+                if not ccADS.setAnnotAssignment(instId, ccdId):
+                    rC.setError(errMsg='Failed to assign %s as "%s".' % (instId, ccdId))
+                    return rC
                 assigned_instances.append("%s=%s" % (instId, ccdId))
-            # Refresh datastore view for subsequent groups (validate may have updated hits).
-            ccADS = ChemCompAssignDataStore(self.__reqObj, verbose=True, log=self.__lfh)
+            ccADS.addGrpToGlbllyAssgndLst(group, ccdId)
+            ccADS.serialize()
+            assigned_groups.append(group)
+            if self.__verbose:
+                self.__lfh.write(
+                    "+ChemCompWebAppWorker._ccAssign_assignAsIs() assigned group %s as %s (%d instance(s)%s)\n"
+                    % (group, ccdId, len(instIds), "; force" if needs_force else "")
+                )
         #
         rC.set("assigned_groups", ",".join(assigned_groups))
         rC.set("force_groups", ",".join(force_groups))
