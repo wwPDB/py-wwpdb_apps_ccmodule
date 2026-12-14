@@ -113,7 +113,7 @@
 # 2020-08-27    ZF     Added blocking 'REF_ONLY' status ligands
 # 2024-12-09    ZF     Added extpdbid
 # 2026-07-16    ZF     Added metal coordination
-# 2026-12-14           DAOTHER-9865: assign_as_is from Batch Search Summary (optional Force Assign)
+# 2026-12-14    DH     DAOTHER-9865: assign_as_is from Batch Search Summary (optional Force Assign)
 #
 ##
 """
