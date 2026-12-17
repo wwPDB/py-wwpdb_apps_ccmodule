@@ -1678,6 +1678,7 @@ class ChemCompWebAppWorker(object):
             rC.set("statustext", "nothing to assign")
             return rC
         #
+
         def _ccd_in_hits(inst_ids, ccd_id):
             wanted = ccd_id.strip().upper()
             for inst_id in inst_ids:
